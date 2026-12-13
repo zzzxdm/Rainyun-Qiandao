@@ -6,10 +6,15 @@ ENV TZ=Asia/Shanghai
 RUN ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone
 
 # 安装 Chromium 和依赖（支持 ARM 和 AMD64）
+# xvfb + xdotool：混合驱动用——Xvfb 下跑有界面 Chrome，
+# Cap 验证组件用 xdotool 发真实系统鼠标点击（CDP 挂着会被
+# Cap 的 instrumentation 判 cdp_trap、服务端拒绝 redeem）
 RUN apt-get update && apt-get install -y \
     ca-certificates \
     chromium \
     chromium-driver \
+    xvfb \
+    xdotool \
     libglib2.0-0 \
     libnss3 \
     libfontconfig1 \

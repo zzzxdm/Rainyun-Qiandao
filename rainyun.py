@@ -5,23 +5,17 @@ import os
 import random
 import re
 import shutil
+import subprocess
 import tempfile
 import time
+import urllib.request
 from dataclasses import dataclass
 
 import cv2
 import ddddocr
 import requests
+import websocket
 from api_client import RainyunAPI
-from selenium import webdriver
-from selenium.common.exceptions import TimeoutException
-from selenium.webdriver import ActionChains
-from selenium.webdriver.chrome.options import Options
-from selenium.webdriver.chrome.service import Service
-from selenium.webdriver.chrome.webdriver import WebDriver
-from selenium.webdriver.common.by import By
-from selenium.webdriver.support import expected_conditions as EC
-from selenium.webdriver.support.wait import WebDriverWait
 
 from config import (
     APP_BASE_URL,
@@ -74,14 +68,446 @@ string_handler = logging.StreamHandler(log_capture_string)
 string_handler.setFormatter(formatter)
 logger.addHandler(string_handler)
 
+# 浏览器默认 UA（有界面 Chrome 自己报的就是这个值，写出来只用于
+# /json/version 这类裸 HTTP 请求，不用于覆盖浏览器 UA）
+_DEFAULT_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36")
+
+
+def _http_get(url, timeout=30):
+    req = urllib.request.Request(url, headers={"User-Agent": _DEFAULT_UA})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read().decode("utf-8", "replace")
+
+
+class CDPClient:
+    """裸 CDP 客户端（websocket-client），带事件捕获。
+
+    call() 读到匹配 id 的响应才返回，途中收到的事件（带 method 的
+    消息，如 Runtime.executionContextCreated）会存进 self.events，
+    供之后查找 iframe 的执行上下文。
+    """
+
+    def __init__(self, ws_url, timeout=120):
+        self.ws = websocket.create_connection(ws_url, timeout=timeout)
+        self.mid = 0
+        self.events = []
+
+    def call(self, method, params=None, session_id=None, timeout=120):
+        self.mid += 1
+        mid = self.mid
+        msg = {"id": mid, "method": method, "params": params or {}}
+        if session_id:
+            msg["sessionId"] = session_id
+        self.ws.settimeout(timeout)
+        self.ws.send(json.dumps(msg))
+        while True:
+            d = json.loads(self.ws.recv())
+            if d.get("id") == mid:
+                if "error" in d:
+                    raise RuntimeError("%s: %s" % (method, d["error"]))
+                return d.get("result", {})
+            if "method" in d:
+                self.events.append(d)
+
+    def eval(self, session_id, expr, context_id=None, await_promise=False,
+             timeout=120):
+        params = {"expression": expr, "awaitPromise": await_promise,
+                  "returnByValue": True}
+        if context_id:
+            params["contextId"] = context_id
+        r = self.call("Runtime.evaluate", params, session_id, timeout=timeout)
+        if "exceptionDetails" in r:
+            raise RuntimeError("evaluate exception: %s"
+                               % json.dumps(r["exceptionDetails"])[:600])
+        return r.get("result", {}).get("value")
+
+    def close(self):
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+
+
+def _el_js(xpath, body):
+    """在当前 document 里按 XPath 找元素，再对它执行 body（body 里用 el）。
+
+    找不到元素返回 null。xpath 用 json.dumps 安全地嵌进 JS 字符串。
+    """
+    return ("(function(){var el=document.evaluate(%s, document, null,"
+            "XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;"
+            "if(!el) return null; return (%s);})()"
+            % (json.dumps(xpath), body))
+
+
+def _qs_js(selector, body):
+    """querySelector 版：按 CSS 选择器找元素，再对它执行 body。"""
+    return ("(function(){var el=document.querySelector(%s);"
+            "if(!el) return null; return (%s);})()"
+            % (json.dumps(selector), body))
+
+
+# 元素“可见”的 JS 判定（Selenium is_displayed 的近似实现）
+_VISIBLE_JS = ("(function(){var r=el.getBoundingClientRect();"
+               "var cs=getComputedStyle(el);"
+               "return r.width>0 && r.height>0 && cs.display!=='none'"
+               " && cs.visibility!=='hidden';})()")
+
+
+class Browser:
+    """Xvfb 下的有界面 Chromium，用裸 CDP 驱动。
+
+    普通点击/读取走 CDP（可信输入，和 Selenium 的底层方式相同）。
+    只有 Cap 验证组件用真实的 X11 输入（xdotool）点击，并且点之前
+    先断开 CDP——Cap 的 instrumentation 会检测到挂着的调试器
+    （cdp_trap），服务端在解题时检测到就会拒绝 redeem。
+    点完立刻重连 CDP 继续读结果。
+    """
+
+    DISPLAY = ":99"
+    PORT = 9222
+    WINDOW = (1280, 800)
+
+    def __init__(self, chrome_bin="/usr/bin/chromium", low_memory=False):
+        self.chrome_bin = chrome_bin
+        self.low_memory = low_memory
+        self.display = self.DISPLAY
+        self.port = self.PORT
+        self.profile_dir = tempfile.mkdtemp(prefix="rainyun-chrome-")
+        self.xvfb_proc = None
+        self.chrome_proc = None
+        self.cdp = None
+        self.sid = None
+        self._start_xvfb()
+        self._start_chrome()
+        self._attach()
+
+    # ---------- 生命周期 ----------
+
+    def _run(self, cmd, timeout=30):
+        env = dict(os.environ)
+        env["DISPLAY"] = self.display
+        return subprocess.run(cmd, env=env, capture_output=True, text=True,
+                              timeout=timeout)
+
+    def _start_xvfb(self):
+        # 清掉上次崩溃残留的同端口 Xvfb / Chrome，避免端口冲突
+        subprocess.run(["pkill", "-f", "Xvfb %s" % self.display],
+                       capture_output=True)
+        subprocess.run(["pkill", "-f", "remote-debugging-port=%d" % self.port],
+                       capture_output=True)
+        time.sleep(1)
+        self.xvfb_proc = subprocess.Popen(
+            ["Xvfb", self.display, "-screen", "0", "1280x1024x24"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(20):
+            r = self._run(["xdotool", "getdisplaygeometry"])
+            if r.returncode == 0 and r.stdout.strip():
+                logger.info("Xvfb 已启动: %s" % r.stdout.strip())
+                return
+            time.sleep(0.5)
+        raise Exception("Xvfb 未能启动")
+
+    def _start_chrome(self):
+        args = [self.chrome_bin, "--no-sandbox", "--disable-gpu",
+                "--disable-dev-shm-usage", "--no-first-run",
+                "--disable-background-networking",
+                "--remote-debugging-port=%d" % self.port,
+                "--user-data-dir=%s" % self.profile_dir,
+                "--window-size=%d,%d" % self.WINDOW,
+                "--window-position=0,0", "about:blank"]
+        if self.low_memory:
+            logger.info("启用 Chrome 低内存模式")
+            args += ["--disable-extensions", "--disable-sync",
+                     "--disable-translate", "--disable-default-apps",
+                     "--disable-software-rasterizer",
+                     "--js-flags=--max-old-space-size=256"]
+        env = dict(os.environ)
+        env["DISPLAY"] = self.display
+        self.chrome_proc = subprocess.Popen(
+            args, env=env,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def _attach(self, timeout=30):
+        ver = None
+        for _ in range(timeout):
+            try:
+                ver = json.loads(_http_get("http://127.0.0.1:%d/json/version"
+                                           % self.port, timeout=5))
+                break
+            except Exception:
+                time.sleep(1)
+        if not ver:
+            raise Exception("Chrome DevTools 未能启动")
+        logger.info("Chrome: %s" % ver.get("Browser", "")[:80])
+        cdp = CDPClient(ver["webSocketDebuggerUrl"])
+        tgt = cdp.call("Target.createTarget", {"url": "about:blank"})
+        att = cdp.call("Target.attachToTarget",
+                       {"targetId": tgt["targetId"], "flatten": True})
+        self.cdp = cdp
+        self.sid = att["sessionId"]
+        self.cdp.call("Page.enable", session_id=self.sid)
+        self.cdp.call("Runtime.enable", session_id=self.sid)
+        self.cdp.call("Network.enable", session_id=self.sid)
+        # 有界面 Chrome 的 UA 本来就是普通 Chrome，不需要像 headless
+        # 那样覆盖 HeadlessChrome；这里只确认并记录。
+        ua = self.eval("navigator.userAgent")
+        if ua and "HeadlessChrome" in ua:
+            normal_ua = ua.replace("HeadlessChrome", "Chrome")
+            self.cdp.call("Emulation.setUserAgentOverride",
+                          {"userAgent": normal_ua}, session_id=self.sid)
+            logger.info("已覆盖 User-Agent（去掉 HeadlessChrome 标记）")
+        else:
+            logger.info("User-Agent 正常: %s" % (ua or "")[:100])
+
+    def quit(self, keep=False):
+        """关闭 CDP 连接；默认同时杀掉 Chrome 和 Xvfb 并清掉 profile。
+
+        keep=True（DEBUG 模式）时只断开 CDP，留着浏览器供排查。
+        """
+        if self.cdp is not None:
+            self.cdp.close()
+            self.cdp = None
+            self.sid = None
+        if keep:
+            logger.info("DEBUG 模式：保留 Chrome / Xvfb 供排查")
+            return
+        if self.chrome_proc is not None:
+            self.chrome_proc.terminate()
+            try:
+                self.chrome_proc.wait(timeout=10)
+            except Exception:
+                self.chrome_proc.kill()
+            self.chrome_proc = None
+        if self.xvfb_proc is not None:
+            self.xvfb_proc.terminate()
+            try:
+                self.xvfb_proc.wait(timeout=10)
+            except Exception:
+                self.xvfb_proc.kill()
+            self.xvfb_proc = None
+        shutil.rmtree(self.profile_dir, ignore_errors=True)
+
+    # ---------- CDP 断开 / 重连（只用于 Cap 点击前后） ----------
+
+    def detach(self):
+        """断开调试器连接。页面本身不受影响，继续正常运行。"""
+        if self.cdp is not None:
+            self.cdp.close()
+            self.cdp = None
+            self.sid = None
+        logger.info("CDP 已断开（解题期间不挂调试器）")
+
+    def reattach(self, timeout=30):
+        """重新连上页面 target（直连页面 websocket，不经过 session）。"""
+        for _ in range(timeout):
+            try:
+                targets = json.loads(_http_get(
+                    "http://127.0.0.1:%d/json/list" % self.port, timeout=5))
+                page = None
+                for t in targets:
+                    if t.get("type") == "page" and "rainyun.com" in t.get("url", ""):
+                        page = t
+                        break
+                if page:
+                    self.cdp = CDPClient(page["webSocketDebuggerUrl"])
+                    self.sid = None
+                    self.cdp.call("Runtime.enable")
+                    self.cdp.call("Page.enable")
+                    self.cdp.call("Network.enable")
+                    logger.info("CDP 已重连")
+                    return True
+            except Exception:
+                pass
+            time.sleep(1)
+        logger.error("CDP 重连失败")
+        return False
+
+    # ---------- 导航 / 求值 ----------
+
+    def navigate(self, url, wait_s=3):
+        self.cdp.call("Page.navigate", {"url": url}, session_id=self.sid)
+        time.sleep(wait_s)
+        return self.current_url()
+
+    def current_url(self):
+        return self.eval("location.href") or ""
+
+    def eval(self, expr, context_id=None, await_promise=False, timeout=120):
+        return self.cdp.eval(self.sid, expr, context_id=context_id,
+                             await_promise=await_promise, timeout=timeout)
+
+    def wait_js(self, cond_js, timeout, frame_ctx=None, poll=0.5):
+        """轮询 JS 条件，直到为真或超时。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            try:
+                if self.eval(cond_js, context_id=frame_ctx):
+                    return True
+            except Exception:
+                pass
+            time.sleep(poll)
+        return False
+
+    # ---------- XPath / 选择器 ----------
+
+    def xpath_eval(self, xpath, body, frame_ctx=None):
+        return self.eval(_el_js(xpath, body), context_id=frame_ctx)
+
+    def xpath_exists(self, xpath, frame_ctx=None):
+        return bool(self.xpath_eval(xpath, "true", frame_ctx))
+
+    def xpath_text(self, xpath, frame_ctx=None):
+        return self.xpath_eval(xpath, "el.textContent", frame_ctx) or ""
+
+    def xpath_visible(self, xpath, frame_ctx=None):
+        return bool(self.xpath_eval(xpath, _VISIBLE_JS, frame_ctx))
+
+    def xpath_click(self, xpath, frame_ctx=None):
+        return bool(self.xpath_eval(xpath, "(el.click(), true)", frame_ctx))
+
+    def xpath_attr(self, xpath, attr, frame_ctx=None):
+        return self.xpath_eval(xpath, "el.getAttribute(%s)" % json.dumps(attr),
+                               frame_ctx)
+
+    def wait_xpath(self, xpath, timeout, visible=False, frame_ctx=None):
+        body = _VISIBLE_JS if visible else "true"
+        return self.wait_js(_el_js(xpath, body), timeout, frame_ctx=frame_ctx)
+
+    def qs_eval(self, selector, body, frame_ctx=None):
+        return self.eval(_qs_js(selector, body), context_id=frame_ctx)
+
+    def qs_click(self, selector, frame_ctx=None):
+        return bool(self.qs_eval(selector, "(el.click(), true)", frame_ctx))
+
+    # ---------- Cookie ----------
+
+    def set_cookies(self, cookies):
+        # mimic 原 load_cookies：去掉 expiry + sameSite（expiry 已过期，
+        # 留着会让 Chrome 直接丢掉 session cookie）
+        cdp_cookies = []
+        for c in cookies:
+            cc = {"name": c["name"], "value": c["value"],
+                  "domain": c.get("domain", ""), "path": c.get("path", "/")}
+            if c.get("httpOnly"):
+                cc["httpOnly"] = True
+            if c.get("secure"):
+                cc["secure"] = True
+            cdp_cookies.append(cc)
+        self.cdp.call("Network.setCookies", {"cookies": cdp_cookies},
+                      session_id=self.sid)
+        return len(cdp_cookies)
+
+    def get_cookies(self):
+        r = self.cdp.call("Network.getAllCookies", session_id=self.sid)
+        return r.get("cookies", [])
+
+    # ---------- 输入 ----------
+
+    def mouse_click(self, vx, vy):
+        """CDP 可信鼠标点击（视口坐标）。用于除 Cap 之外的所有点击，
+        和 Selenium 元素点击的底层方式相同。"""
+        self.cdp.call("Input.dispatchMouseEvent",
+                      {"type": "mouseMoved", "x": vx, "y": vy},
+                      session_id=self.sid)
+        self.cdp.call("Input.dispatchMouseEvent",
+                      {"type": "mousePressed", "x": vx, "y": vy,
+                       "button": "left", "clickCount": 1}, session_id=self.sid)
+        self.cdp.call("Input.dispatchMouseEvent",
+                      {"type": "mouseReleased", "x": vx, "y": vy,
+                       "button": "left", "clickCount": 1}, session_id=self.sid)
+
+    def window_geometry(self):
+        return self.eval(
+            "(function(){return {screenX:window.screenX,"
+            " screenY:window.screenY, outerH:window.outerHeight,"
+            " innerH:window.innerHeight};})()") or {}
+
+    def viewport_to_screen(self, vx, vy, win=None):
+        """视口坐标 -> 屏幕坐标（xdotool 用）。"""
+        win = win or self.window_geometry()
+        sx = (win.get("screenX") or 0) + vx
+        sy = (win.get("screenY") or 0) + ((win.get("outerH") or 0)
+                                          - (win.get("innerH") or 0)) + vy
+        return int(sx), int(sy)
+
+    def xdotool_click(self, sx, sy):
+        """真实的 X11 鼠标输入（屏幕坐标）。只用于 Cap 验证组件。"""
+        r = self._run(["xdotool", "search", "--onlyvisible",
+                       "--class", "chromium"])
+        win = r.stdout.strip().split("\n")[0] if r.stdout.strip() else ""
+        if win:
+            self._run(["xdotool", "windowactivate", "--sync", win])
+        start_x, start_y = 420, 180
+        steps = 14
+        for k in range(1, steps + 1):
+            t = k / steps
+            ease = 1 - (1 - t) * (1 - t)
+            mx = int(start_x + (sx - start_x) * ease + random.uniform(-3, 3))
+            my = int(start_y + (sy - start_y) * ease + random.uniform(-3, 3))
+            self._run(["xdotool", "mousemove", str(mx), str(my)])
+            time.sleep(random.uniform(0.02, 0.05))
+        time.sleep(0.2)
+        self._run(["xdotool", "mousemove", str(int(sx)), str(int(sy))])
+        self._run(["xdotool", "click", "1"])
+
+    # ---------- iframe ----------
+
+    def get_frame_tree(self):
+        return self.cdp.call("Page.getFrameTree", session_id=self.sid)
+
+    def find_frame_id(self, name=None, url_substr=None):
+        """在 frame 树里找 iframe：按 name 或 URL 子串匹配。"""
+        tree = self.get_frame_tree()
+        stack = [tree.get("frameTree", {})]
+        while stack:
+            node = stack.pop()
+            fr = node.get("frame", {})
+            if name and fr.get("name") == name:
+                return fr.get("id")
+            if url_substr and url_substr in (fr.get("url") or ""):
+                return fr.get("id")
+            for child in node.get("childFrames", []) or []:
+                stack.append(child)
+        return None
+
+    def find_frame_context(self, frame_id, timeout=10):
+        """从已捕获的 Runtime.executionContextCreated 事件里找
+        某个 frame 的默认执行上下文 id。"""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            live = {}
+            for ev in self.cdp.events:
+                if ev.get("method") == "Runtime.executionContextCreated":
+                    ctx = ev["params"]["context"]
+                    aux = ctx.get("auxData", {})
+                    if aux.get("isDefault"):
+                        live[aux.get("frameId")] = ctx["id"]
+                elif ev.get("method") == "Runtime.executionContextDestroyed":
+                    ctx_id = ev["params"].get("executionContextId")
+                    for fid, cid in list(live.items()):
+                        if cid == ctx_id:
+                            del live[fid]
+            if frame_id in live:
+                return live[frame_id]
+            try:
+                self.eval("1")
+            except Exception:
+                pass
+            time.sleep(0.5)
+        return None
+
+
 @dataclass
 class RuntimeContext:
-    driver: WebDriver
-    wait: WebDriverWait
+    browser: Browser
+    timeout: int
     ocr: ddddocr.DdddOcr
     det: ddddocr.DdddOcr
     temp_dir: str
     api: RainyunAPI
+    captcha_ctx: str | None = None  # 腾讯验证码 iframe 的执行上下文 id
+    captcha_frame_id: str | None = None
 
 
 def build_app_url(path: str) -> str:
@@ -103,7 +529,7 @@ def clear_temp_dir(temp_dir: str) -> None:
 
 def save_cookies(ctx: RuntimeContext):
     """保存 cookies 到文件"""
-    cookies = ctx.driver.get_cookies()
+    cookies = ctx.browser.get_cookies()
     with open(COOKIE_FILE, "w") as f:
         json.dump(cookies, f)
     logger.info(f"Cookies 已保存到 {COOKIE_FILE}")
@@ -118,16 +544,13 @@ def load_cookies(ctx: RuntimeContext) -> bool:
         with open(COOKIE_FILE, "r") as f:
             cookies = json.load(f)
         # 先访问域名以便设置 cookie
-        ctx.driver.get(build_app_url("/"))
+        ctx.browser.navigate(build_app_url("/"))
         for cookie in cookies:
             # 移除可能导致问题的字段
             cookie.pop("sameSite", None)
             cookie.pop("expiry", None)
-            try:
-                ctx.driver.add_cookie(cookie)
-            except Exception as e:
-                logger.warning(f"添加 cookie 失败: {e}")
-        logger.info("Cookies 已加载")
+        n = ctx.browser.set_cookies(cookies)
+        logger.info(f"Cookies 已加载 ({n} 个)")
         return True
     except Exception as e:
         logger.error(f"加载 cookies 失败: {e}")
@@ -136,14 +559,14 @@ def load_cookies(ctx: RuntimeContext) -> bool:
 
 def check_login_status(ctx: RuntimeContext) -> bool:
     """检查是否已登录"""
-    ctx.driver.get(build_app_url("/dashboard"))
-    time.sleep(3)
+    ctx.browser.navigate(build_app_url("/dashboard"), wait_s=3)
+    url = ctx.browser.current_url()
     # 如果跳转到登录页面，说明 cookie 失效
-    if "login" in ctx.driver.current_url:
+    if "login" in url:
         logger.info("Cookie 已失效，需要重新登录")
         return False
     # 检查是否成功加载 dashboard
-    if ctx.driver.current_url == build_app_url("/dashboard"):
+    if url == build_app_url("/dashboard"):
         logger.info("Cookie 有效，已登录")
         return True
     return False
@@ -159,77 +582,124 @@ XPATH_CONFIG = {
     "CHECKIN_REWARD_POINT": "//button[contains(@class, 'daily-check-in__reward') and .//span[contains(text(), '积分')]]",
     # Cap 人机验证弹窗（改版后取代腾讯验证码）
     "CAP_DIALOG": "//div[contains(@class, 'cap-captcha-dialog')]",
-    # 验证码相关定位符统一为 (By, selector) 结构，避免 ID/XPath 混用
-    # 注意：以下腾讯验证码定位符只用于登录流程，签到流程已改用 Cap 验证
-    "CAPTCHA_SUBMIT": (By.XPATH, "//div[@id='tcStatus']/div[2]/div[2]/div/div"),
-    "CAPTCHA_RELOAD": (By.ID, "reload"),
-    "CAPTCHA_BG": (By.ID, "slideBg"),
-    "CAPTCHA_OP": (By.ID, "tcOperation"),
-    "CAPTCHA_IMG_INSTRUCTION": (By.XPATH, "//div[@id='instruction']//img")
+    # 腾讯验证码定位符只用于登录流程，签到流程已改用 Cap 验证
+    "CAPTCHA_SUBMIT": "//div[@id='tcStatus']/div[2]/div[2]/div/div",
+    "CAPTCHA_RELOAD_ID": "reload",
+    "CAPTCHA_BG_ID": "slideBg",
+    "CAPTCHA_OP_ID": "tcOperation",
+    "CAPTCHA_IMG_INSTRUCTION": "#instruction img",
+    "CAPTCHA_IFRAME_ID": "tcaptcha_iframe_dy",
 }
 
 # Cap 验证弹窗出现后，等待签到完成的轮询上限（秒）
 CHECKIN_RESULT_TIMEOUT = 120
 
 
-def override_user_agent(driver: WebDriver) -> None:
-    """把 HeadlessChrome UA 换成普通 Chrome UA。
+def _click_earn_link(ctx: RuntimeContext) -> bool:
+    """点页面里指向赚取积分页的站内链接，返回是否点到了。
 
-    Cap 挑战接口会直接 403 掉 HeadlessChrome UA 的请求
-    （{"error":"Blocked"}），换成普通 UA 才能拿到 challenge。
-    用浏览器自己报的版本号拼，不硬编码版本。
+    直接整页 GET /account/reward/earn 会被 SPA 的路由守卫弹回
+    /dashboard（冷启动时守卫跑在应用启动完成之前），而站内链接
+    走 Vue Router 的客户端跳转，应用已启动完成，守卫能通过
+    （实测 2026-12-13：整页 GET 三次全弹回，点链接一次即达）。
+    公告弹窗是异步渲染的，点之前先等链接出现。
     """
-    try:
-        ua = driver.execute_script("return navigator.userAgent")
-        if "HeadlessChrome" in ua:
-            normal_ua = ua.replace("HeadlessChrome", "Chrome")
-            driver.execute_cdp_cmd("Emulation.setUserAgentOverride", {"userAgent": normal_ua})
-            logger.info("已覆盖 User-Agent（去掉 HeadlessChrome 标记）")
-    except Exception as e:
-        logger.warning(f"覆盖 User-Agent 失败（继续用默认 UA）: {e}")
+    found = ctx.browser.wait_js(
+        "(function(){var as=document.querySelectorAll('a');"
+        "for(var i=0;i<as.length;i++){var h=as[i].getAttribute('href')||'';"
+        "if(h.indexOf('/account/reward/earn')>=0) return true;}"
+        "return false;})()",
+        15)
+    if not found:
+        logger.info("页面里没有指向赚取积分页的站内链接")
+        return False
+    href = ctx.browser.eval(
+        "(function(){var as=document.querySelectorAll('a');"
+        "for(var i=0;i<as.length;i++){var h=as[i].getAttribute('href')||'';"
+        "if(h.indexOf('/account/reward/earn')>=0){as[i].click();return h;}}"
+        "return null;})()")
+    if href:
+        logger.info(f"已点站内链接进入赚取积分页: {href}")
+        return True
+    return False
 
 
 def open_earn_page(ctx: RuntimeContext) -> None:
     """打开赚取积分页。
 
-    直接 GET 深链接偶尔会被 SPA 路由弹回 dashboard，
-    先过 dashboard 再进赚取积分页更稳；失败重试一次。
+    优先点站内链接（客户端跳转，绕过冷启动路由守卫）；
+    找不到链接或跳转后卡片未出现时，退回整页 GET（原逻辑），
+    失败重试一次。
     """
-    ctx.driver.get(build_app_url("/dashboard"))
+    ctx.browser.navigate(build_app_url("/dashboard"), wait_s=3)
+    # 等应用启动完成再跳转（readyState + 额外沉淀），否则路由守卫
+    # 可能因应用未就绪而拦截
+    ctx.browser.wait_js("document.readyState==='complete'", ctx.timeout)
     time.sleep(3)
-    for attempt in (1, 2):
-        ctx.driver.get(build_app_url("/account/reward/earn"))
-        try:
-            ctx.wait.until(EC.presence_of_element_located((By.XPATH, XPATH_CONFIG["CHECKIN_CARD"])))
+    if _click_earn_link(ctx):
+        if ctx.browser.wait_xpath(XPATH_CONFIG["CHECKIN_CARD"], ctx.timeout):
             return
-        except TimeoutException:
-            if attempt == 1:
-                logger.warning("赚取积分页未加载出签到卡片，重试一次")
-                continue
-            raise Exception("赚取积分页未加载出签到卡片，可能页面结构已变更")
+        logger.warning("站内链接跳转后未出现签到卡片，改用整页 GET")
+    for attempt in (1, 2):
+        ctx.browser.navigate(build_app_url("/account/reward/earn"), wait_s=3)
+        if ctx.browser.wait_xpath(XPATH_CONFIG["CHECKIN_CARD"], ctx.timeout):
+            return
+        if attempt == 1:
+            logger.warning("赚取积分页未加载出签到卡片，重试一次")
+            continue
+        raise Exception("赚取积分页未加载出签到卡片，可能页面结构已变更")
+
+
+# Cap widget 的 shadow DOM 内可点元素（实测是 DIV.captcha-trigger，
+# 不是 <button>；按这个顺序找）
+_CAP_TRIGGER_JS = (
+    "(function(){var w=document.querySelector('cap-widget');"
+    "if(!w||!w.shadowRoot) return null;"
+    "var el=w.shadowRoot.querySelector('.captcha-trigger')"
+    "||w.shadowRoot.querySelector('button')"
+    "||w.shadowRoot.querySelector('[role=button]')"
+    "||w.shadowRoot.querySelector('.captcha');"
+    "if(!el) return null; var r=el.getBoundingClientRect();"
+    "return {x:r.x+r.width/2, y:r.y+r.height/2,"
+    " w:r.width, h:r.height, text:(el.textContent||'').slice(0,40)};})()")
 
 
 def click_cap_widget(ctx: RuntimeContext) -> bool:
-    """点击 Cap 验证组件（<cap-widget> 的 shadow DOM 内按钮）。
+    """点击 Cap 验证组件。
 
-    直接点 host 元素在 headless 下经常点不到内部按钮，
-    用 JS 点 shadowRoot 里的 button；失败则退回 ActionChains 点 host。
+    混合驱动的关键一步：先用 CDP 把 widget 滚到视口内并测好屏幕坐标，
+    然后断开 CDP，再用 xdotool 发真实的系统鼠标事件去点，
+    点完立刻重连 CDP。Cap 的 instrumentation 在解题时检测到挂着的
+    调试器就会判 cdp_trap、服务端拒绝 redeem，所以点击和解题期间
+    不能挂调试器；点之前断开即可绕过（实测 2026-12-13）。
     """
-    clicked = ctx.driver.execute_script(
-        "var w=document.querySelector('cap-widget');"
-        "if(!w||!w.shadowRoot) return false;"
-        "var b=w.shadowRoot.querySelector('button')||w.shadowRoot.querySelector('[role=button]')||w.shadowRoot.querySelector('.captcha');"
-        "if(!b) return false; b.click(); return true;"
-    )
-    if clicked:
-        return True
-    try:
-        widget = ctx.driver.find_element(By.TAG_NAME, "cap-widget")
-        ActionChains(ctx.driver).move_to_element(widget).click().perform()
-        return True
-    except Exception as e:
-        logger.warning(f"点击 Cap 验证组件失败: {e}")
+    ctx.browser.eval(
+        "(function(){var w=document.querySelector('cap-widget');"
+        "if(!w) return false; w.scrollIntoView({block:'center'});"
+        "return true;})()")
+    time.sleep(1)
+    geom = ctx.browser.eval(_CAP_TRIGGER_JS)
+    if not geom:
+        logger.error("找不到 Cap 验证组件的可点元素")
         return False
+    win = ctx.browser.window_geometry()
+    sx, sy = ctx.browser.viewport_to_screen(geom["x"], geom["y"], win)
+    logger.info("Cap 验证组件屏幕坐标: (%d, %d)，断开 CDP 后用真实鼠标点击"
+                % (sx, sy))
+    ctx.browser.detach()
+    time.sleep(1)
+    try:
+        ctx.browser.xdotool_click(sx, sy)
+    except Exception as e:
+        logger.warning(f"xdotool 点击失败: {e}")
+        ctx.browser.reattach()
+        return False
+    logger.info("已用真实鼠标点击 Cap 验证，等待验证完成")
+    time.sleep(1)
+    if not ctx.browser.reattach():
+        logger.error("点击后 CDP 重连失败")
+        return False
+    return True
 
 
 def wait_for_checkin_result(ctx: RuntimeContext, start_points: int) -> int:
@@ -239,11 +709,6 @@ def wait_for_checkin_result(ctx: RuntimeContext, start_points: int) -> int:
     失败标志：出现“人机验证失败”提示，或超时。
     """
     deadline = time.time() + CHECKIN_RESULT_TIMEOUT
-    modal = None
-    try:
-        modal = ctx.driver.find_element(By.XPATH, XPATH_CONFIG["CHECKIN_MODAL"])
-    except Exception:
-        pass
     while time.time() < deadline:
         # 优先用 API 积分判断，最可靠
         try:
@@ -253,13 +718,17 @@ def wait_for_checkin_result(ctx: RuntimeContext, start_points: int) -> int:
         except Exception:
             pass
         try:
-            if modal is not None and modal.is_displayed() and "已领取" in modal.text:
+            modal_text = ctx.browser.xpath_text(XPATH_CONFIG["CHECKIN_MODAL"])
+            modal_visible = ctx.browser.xpath_visible(XPATH_CONFIG["CHECKIN_MODAL"])
+            if modal_visible and "已领取" in modal_text:
                 current_points = ctx.api.get_user_points()
                 return current_points - start_points
         except Exception:
             pass
         try:
-            if "人机验证失败" in ctx.driver.page_source:
+            body_text = ctx.browser.eval(
+                "document.body ? document.body.innerText : ''") or ""
+            if "人机验证失败" in body_text:
                 raise Exception("Cap 人机验证失败，请检查后重试")
         except Exception as e:
             if "Cap 人机验证失败" in str(e):
@@ -278,108 +747,139 @@ def do_daily_checkin(ctx: RuntimeContext, start_points: int) -> int:
     绝不再全页搜“已完成”（其他任务卡片全是“已完成”，会误判）。
     """
     open_earn_page(ctx)
-    card = ctx.wait.until(EC.presence_of_element_located((By.XPATH, XPATH_CONFIG["CHECKIN_CARD"])))
-    card_text = card.text or ""
+    if not ctx.browser.wait_xpath(XPATH_CONFIG["CHECKIN_CARD"], ctx.timeout):
+        raise Exception("赚取积分页未加载出签到卡片")
+    card_text = ctx.browser.xpath_text(XPATH_CONFIG["CHECKIN_CARD"])
     if "已完成" in card_text or "已领取" in card_text:
         logger.info("今日已签到（每日签到卡片显示已完成），跳过签到流程")
         return 0
 
     logger.info("点击每日签到卡片")
-    ctx.wait.until(EC.element_to_be_clickable((By.XPATH, XPATH_CONFIG["CHECKIN_CARD"]))).click()
-    modal = ctx.wait.until(EC.visibility_of_element_located((By.XPATH, XPATH_CONFIG["CHECKIN_MODAL"])))
-    modal_text = modal.text or ""
+    if not ctx.browser.wait_xpath(XPATH_CONFIG["CHECKIN_CARD"], ctx.timeout,
+                                  visible=True):
+        raise Exception("签到卡片不可点")
+    ctx.browser.xpath_click(XPATH_CONFIG["CHECKIN_CARD"])
+    if not ctx.browser.wait_xpath(XPATH_CONFIG["CHECKIN_MODAL"], ctx.timeout,
+                                  visible=True):
+        raise Exception("签到弹窗未出现")
+    modal_text = ctx.browser.xpath_text(XPATH_CONFIG["CHECKIN_MODAL"])
     if "已领取" in modal_text or "明天再来" in modal_text:
         logger.info("今日已签到（弹窗显示已领取），跳过签到流程")
         return 0
 
     logger.info("选择奖励：500 积分（不选抽奖券）")
-    ctx.wait.until(EC.element_to_be_clickable((By.XPATH, XPATH_CONFIG["CHECKIN_REWARD_POINT"]))).click()
+    if not ctx.browser.wait_xpath(XPATH_CONFIG["CHECKIN_REWARD_POINT"],
+                                  ctx.timeout, visible=True):
+        raise Exception("奖励选择按钮未出现")
+    ctx.browser.xpath_click(XPATH_CONFIG["CHECKIN_REWARD_POINT"])
 
-    try:
-        ctx.wait.until(EC.visibility_of_element_located((By.XPATH, XPATH_CONFIG["CAP_DIALOG"])), 20)
+    if ctx.browser.wait_xpath(XPATH_CONFIG["CAP_DIALOG"], 20, visible=True):
         logger.info("出现 Cap 人机验证，正在验证")
-    except TimeoutException:
-        # 没弹验证也可能直接成功，等积分结果判定
-        logger.info("未出现 Cap 验证弹窗，直接等待签到结果")
-    else:
         if not click_cap_widget(ctx):
             raise Exception("无法点击 Cap 验证组件")
         logger.info("已点击验证，等待 Cap 完成验证")
+    else:
+        # 没弹验证也可能直接成功，等积分结果判定
+        logger.info("未出现 Cap 验证弹窗，直接等待签到结果")
 
     earned = wait_for_checkin_result(ctx, start_points)
     logger.info(f"签到成功，本次获得 {earned} 积分")
     return earned
 
 
+def _set_input_value(browser: Browser, name: str, value: str) -> bool:
+    """给 input 赋值（Vue 兼容：走原生 setter + 派发 input/change 事件）。
+
+    注意：value 里是账号/密码，调用处不要把这段 JS 打进日志。
+    """
+    js = ("(function(){var el=document.querySelector(%s);"
+          "if(!el) return false;"
+          "var setter=Object.getOwnPropertyDescriptor("
+          "window.HTMLInputElement.prototype,'value').set;"
+          "setter.call(el, %s);"
+          "el.dispatchEvent(new Event('input',{bubbles:true}));"
+          "el.dispatchEvent(new Event('change',{bubbles:true}));"
+          "return true;})()"
+          % (json.dumps('[name="%s"]' % name), json.dumps(value)))
+    return bool(browser.eval(js))
+
+
 def do_login(ctx: RuntimeContext, user: str, pwd: str) -> bool:
     """执行登录流程"""
     logger.info("发起登录请求")
-    ctx.driver.get(build_app_url("/auth/login"))
-    try:
-        username = ctx.wait.until(EC.visibility_of_element_located((By.NAME, 'login-field')))
-        password = ctx.wait.until(EC.visibility_of_element_located((By.NAME, 'login-password')))
-        # 优化：使用文本和类型定位登录按钮，增强稳定性
-        login_button = ctx.wait.until(EC.visibility_of_element_located((By.XPATH, XPATH_CONFIG["LOGIN_BTN"])))
-        username.send_keys(user)
-        password.send_keys(pwd)
-        login_button.click()
-    except TimeoutException:
+    ctx.browser.navigate(build_app_url("/auth/login"), wait_s=3)
+    if not ctx.browser.wait_js(
+            "!!document.querySelector('[name=\"login-field\"]')", ctx.timeout):
         logger.error("页面加载超时，请尝试延长超时时间或切换到国内网络环境！")
         return False
-    try:
-        login_captcha = ctx.wait.until(EC.visibility_of_element_located((By.ID, 'tcaptcha_iframe_dy')))
+    if not ctx.browser.wait_js(
+            "!!document.querySelector('[name=\"login-password\"]')",
+            ctx.timeout):
+        logger.error("页面加载超时，请尝试延长超时时间或切换到国内网络环境！")
+        return False
+    if not ctx.browser.wait_xpath(XPATH_CONFIG["LOGIN_BTN"], ctx.timeout,
+                                  visible=True):
+        logger.error("页面加载超时，请尝试延长超时时间或切换到国内网络环境！")
+        return False
+    _set_input_value(ctx.browser, "login-field", user)
+    _set_input_value(ctx.browser, "login-password", pwd)
+    ctx.browser.xpath_click(XPATH_CONFIG["LOGIN_BTN"])
+    # 腾讯验证码在 iframe 里（cross-origin，只能用 CDP 的 frame 执行上下文读）
+    iframe_id = XPATH_CONFIG["CAPTCHA_IFRAME_ID"]
+    if ctx.browser.wait_js(
+            "!!document.getElementById(%s)" % json.dumps(iframe_id),
+            ctx.timeout):
         logger.warning("触发验证码！")
-        ctx.driver.switch_to.frame("tcaptcha_iframe_dy")
+        frame_id = ctx.browser.find_frame_id(name=iframe_id,
+                                             url_substr="captcha")
+        if not frame_id:
+            logger.error("找不到验证码 iframe 的 frame")
+            return False
+        frame_ctx = ctx.browser.find_frame_context(frame_id, timeout=10)
+        if not frame_ctx:
+            logger.error("找不到验证码 iframe 的执行上下文")
+            return False
+        ctx.captcha_frame_id = frame_id
+        ctx.captcha_ctx = frame_ctx
         if not process_captcha(ctx):
             logger.error("登录验证码识别失败")
             return False
-    except TimeoutException:
+    else:
         logger.info("未触发验证码")
     time.sleep(2)  # 给页面一点点缓冲时间
-    ctx.driver.switch_to.default_content()
-    try:
-        # 使用显式等待检测登录是否成功（通过判断 URL 变化）
-        ctx.wait.until(EC.url_contains("dashboard"))
+    deadline = time.time() + ctx.timeout
+    logged_in = False
+    while time.time() < deadline:
+        if "dashboard" in ctx.browser.current_url():
+            logged_in = True
+            break
+        time.sleep(1)
+    if logged_in:
         logger.info("登录成功！")
         save_cookies(ctx)
         return True
-    except TimeoutException:
-        logger.error(f"登录超时或失败！当前 URL: {ctx.driver.current_url}")
-        return False
+    logger.error(f"登录超时或失败！当前 URL: {ctx.browser.current_url()}")
+    return False
 
 
-def init_selenium(debug: bool, linux: bool) -> WebDriver:
-    ops = Options()
-    ops.add_argument("--no-sandbox")
-    if debug:
-        ops.add_experimental_option("detach", True)
-    if linux:
-        ops.add_argument("--headless")
-        ops.add_argument("--disable-gpu")
-        ops.add_argument("--disable-dev-shm-usage")
-        # 低配模式：适用于 1核1G 小鸡
-        if CHROME_LOW_MEMORY:
-            logger.info("启用 Chrome 低内存模式")
-            # 注意：--single-process 在 Docker 容器中容易导致崩溃，不使用
-            ops.add_argument("--disable-extensions")
-            ops.add_argument("--disable-background-networking")
-            ops.add_argument("--disable-sync")
-            ops.add_argument("--disable-translate")
-            ops.add_argument("--disable-default-apps")
-            ops.add_argument("--no-first-run")
-            ops.add_argument("--disable-software-rasterizer")
-            ops.add_argument("--js-flags=--max-old-space-size=256")
-        # 设置 Chromium 二进制路径（支持 ARM 和 AMD64）
-        chrome_bin = os.environ.get("CHROME_BIN")
-        if chrome_bin and os.path.exists(chrome_bin):
-            ops.binary_location = chrome_bin
-        # 容器环境使用系统 chromedriver
-        chromedriver_path = os.environ.get("CHROMEDRIVER_PATH", "/usr/local/bin/chromedriver")
-        if os.path.exists(chromedriver_path):
-            return webdriver.Chrome(service=Service(chromedriver_path), options=ops)
-        return webdriver.Chrome(service=Service("./chromedriver"), options=ops)
-    return webdriver.Chrome(service=Service("chromedriver.exe"), options=ops)
+def init_browser(debug: bool = False) -> Browser:
+    """启动混合驱动浏览器：Xvfb + 有界面 Chromium + 裸 CDP。
 
+    注意：不要注入 stealth.min.js 之类的反检测脚本。
+    Cap 人机验证的 instrumentation 会检测被 patch 的原生函数，
+    注入后验证永远超时失败（实测 2026-12-09）。
+    有界面 Chrome 的 UA 本来就是普通 Chrome，不用覆盖。
+    另外 Cap 挑战接口会直接 403 HeadlessChrome UA 的请求，
+    有界面模式下不存在这个问题。
+    （登录流程的腾讯验证码处理函数 process_captcha 不受影响）
+    """
+    chrome_bin = os.environ.get("CHROME_BIN", "/usr/bin/chromium")
+    if chrome_bin and not os.path.exists(chrome_bin):
+        logger.warning(f"CHROME_BIN 不存在: {chrome_bin}，改用 /usr/bin/chromium")
+        chrome_bin = "/usr/bin/chromium"
+    logger.info("初始化浏览器（Xvfb 有界面 Chrome + CDP）")
+    browser = Browser(chrome_bin=chrome_bin, low_memory=CHROME_LOW_MEMORY)
+    return browser
 
 def download_image(url: str, output_path: str) -> bool:
     output_dir = os.path.dirname(output_path)
@@ -435,13 +935,13 @@ def get_height_from_style(style):
     return float(match.group(1))
 
 
-def get_element_size(element) -> tuple[float, float]:
-    size = element.size or {}
-    width = size.get("width", 0)
-    height = size.get("height", 0)
-    if not width or not height:
-        raise ValueError("无法从元素尺寸解析宽高")
-    return float(width), float(height)
+def _frame_el_visible_js(selector):
+    """iframe 内某个选择器的元素是否可见（供 wait_js 用）。"""
+    return ("(function(){var el=document.querySelector(%s);"
+            "if(!el) return false; var r=el.getBoundingClientRect();"
+            "var cs=getComputedStyle(el);"
+            "return r.width>0 && r.height>0 && cs.display!=='none'"
+            " && cs.visibility!=='hidden';})()" % json.dumps(selector))
 
 
 def process_captcha(ctx: RuntimeContext, retry_count: int = 0):
@@ -450,12 +950,20 @@ def process_captcha(ctx: RuntimeContext, retry_count: int = 0):
     - 整体重试上限由 CAPTCHA_RETRY_LIMIT (config.py) 控制
     - 启用 CAPTCHA_RETRY_UNLIMITED 后无限重试直到成功
     - 内部图片下载重试由 DOWNLOAD_MAX_RETRIES (config.py) 独立控制
+
+    腾讯验证码在 cross-origin iframe 里，DOM 读写走 CDP 的 frame
+    执行上下文（ctx.captcha_ctx）；位置点击走 CDP 可信鼠标事件
+    （视口坐标），不需要断开 CDP——腾讯验证码没有 Cap 那种
+    cdp_trap 检测，Selenium（底层同样是 CDP）本来就能过。
     """
     def refresh_captcha() -> bool:
         try:
-            reload_btn = ctx.driver.find_element(*XPATH_CONFIG["CAPTCHA_RELOAD"])
+            ok = ctx.browser.qs_eval(
+                "#%s" % XPATH_CONFIG["CAPTCHA_RELOAD_ID"],
+                "(el.click(), true)", frame_ctx=ctx.captcha_ctx)
+            if not ok:
+                raise RuntimeError("找不到刷新按钮")
             time.sleep(2)
-            reload_btn.click()
             time.sleep(2)
             return True
         except Exception as refresh_error:
@@ -503,30 +1011,62 @@ def process_captcha(ctx: RuntimeContext, retry_count: int = 0):
                             result[similarity_key] = similarity
                             result[position_key] = f"{int((x1 + x2) / 2)},{int((y1 + y2) / 2)}"
                 if check_answer(result):
+                    # 先取 iframe 和滑块在主视口里的位置（只取一次，循环内复用）
+                    iframe_rect = ctx.browser.eval(
+                        "(function(){var f=document.getElementById(%s);"
+                        "if(!f) return null; var r=f.getBoundingClientRect();"
+                        "return {x:r.x, y:r.y};})()"
+                        % json.dumps(XPATH_CONFIG["CAPTCHA_IFRAME_ID"]))
+                    if not iframe_rect:
+                        raise CaptchaRetryableError("验证码 iframe 已消失")
                     for i in range(3):
                         similarity_key = f"sprite_{i + 1}.similarity"
                         position_key = f"sprite_{i + 1}.position"
                         positon = result[position_key]
                         logger.info(f"图案 {i + 1} 位于 ({positon})，匹配率：{result[similarity_key]:.4f}")
-                        slide_bg = ctx.wait.until(EC.visibility_of_element_located(XPATH_CONFIG["CAPTCHA_BG"]))
-                        style = slide_bg.get_attribute("style")
+                        style = ctx.browser.qs_eval(
+                            "#%s" % XPATH_CONFIG["CAPTCHA_BG_ID"],
+                            "el.getAttribute('style')",
+                            frame_ctx=ctx.captcha_ctx)
+                        bg_rect = ctx.browser.eval(
+                            "(function(){var el=document.getElementById(%s);"
+                            "if(!el) return null; var r=el.getBoundingClientRect();"
+                            "return {x:r.x, y:r.y, w:r.width, h:r.height};})()"
+                            % json.dumps(XPATH_CONFIG["CAPTCHA_BG_ID"]),
+                            context_id=ctx.captcha_ctx)
+                        if not bg_rect:
+                            raise CaptchaRetryableError("验证码滑块已消失")
                         x, y = int(positon.split(",")[0]), int(positon.split(",")[1])
                         width_raw, height_raw = captcha.shape[1], captcha.shape[0]
                         try:
                             width = get_width_from_style(style)
                             height = get_height_from_style(style)
                         except ValueError:
-                            width, height = get_element_size(slide_bg)
-                        x_offset, y_offset = float(-width / 2), float(-height / 2)
-                        final_x, final_y = int(x_offset + x / width_raw * width), int(y_offset + y / height_raw * height)
-                        ActionChains(ctx.driver).move_to_element_with_offset(slide_bg, final_x, final_y).click().perform()
-                    confirm = ctx.wait.until(
-                        EC.element_to_be_clickable(XPATH_CONFIG["CAPTCHA_SUBMIT"]))
+                            width, height = bg_rect["w"], bg_rect["h"]
+                        # 目标点在滑块内的坐标（相对左上角），再换算到主视口
+                        tx = x / width_raw * width
+                        ty = y / height_raw * height
+                        vx = iframe_rect["x"] + bg_rect["x"] + tx
+                        vy = iframe_rect["y"] + bg_rect["y"] + ty
+                        ctx.browser.mouse_click(vx, vy)
+                    if not ctx.browser.wait_js(
+                            _el_js(XPATH_CONFIG["CAPTCHA_SUBMIT"], _VISIBLE_JS),
+                            ctx.timeout, frame_ctx=ctx.captcha_ctx):
+                        raise CaptchaRetryableError("验证码提交按钮未出现")
                     logger.info("提交验证码")
-                    confirm.click()
+                    ctx.browser.xpath_click(XPATH_CONFIG["CAPTCHA_SUBMIT"],
+                                            frame_ctx=ctx.captcha_ctx)
                     time.sleep(5)
-                    result_el = ctx.wait.until(EC.visibility_of_element_located(XPATH_CONFIG["CAPTCHA_OP"]))
-                    if 'show-success' in result_el.get_attribute("class"):
+                    if not ctx.browser.wait_js(
+                            _frame_el_visible_js(
+                                "#%s" % XPATH_CONFIG["CAPTCHA_OP_ID"]),
+                            ctx.timeout, frame_ctx=ctx.captcha_ctx):
+                        raise CaptchaRetryableError("验证码结果元素未出现")
+                    op_class = ctx.browser.qs_eval(
+                        "#%s" % XPATH_CONFIG["CAPTCHA_OP_ID"],
+                        "el.getAttribute('class')",
+                        frame_ctx=ctx.captcha_ctx) or ""
+                    if 'show-success' in op_class:
                         logger.info("验证码通过")
                         return True
                     else:
@@ -546,7 +1086,7 @@ def process_captcha(ctx: RuntimeContext, retry_count: int = 0):
             if not refresh_captcha():
                 return False
             current_retry += 1
-        except (TimeoutException, ValueError, CaptchaRetryableError) as e:
+        except (ValueError, CaptchaRetryableError) as e:
             # 修复：仅捕获预期异常（超时、解析失败、下载失败），其他程序错误直接抛出便于排查
             logger.error(f"验证码处理异常: {type(e).__name__} - {e}")
             # 尝试刷新验证码重试
@@ -557,15 +1097,25 @@ def process_captcha(ctx: RuntimeContext, retry_count: int = 0):
 
 def download_captcha_img(ctx: RuntimeContext):
     clear_temp_dir(ctx.temp_dir)
-    slide_bg = ctx.wait.until(EC.visibility_of_element_located(XPATH_CONFIG["CAPTCHA_BG"]))
-    img1_style = slide_bg.get_attribute("style")
+    if not ctx.browser.wait_js(
+            _frame_el_visible_js("#%s" % XPATH_CONFIG["CAPTCHA_BG_ID"]),
+            ctx.timeout, frame_ctx=ctx.captcha_ctx):
+        raise CaptchaRetryableError("验证码背景元素未出现")
+    img1_style = ctx.browser.qs_eval(
+        "#%s" % XPATH_CONFIG["CAPTCHA_BG_ID"],
+        "el.getAttribute('style')", frame_ctx=ctx.captcha_ctx)
     img1_url = get_url_from_style(img1_style)
     logger.info("开始下载验证码图片(1): " + img1_url)
     # 修复：检查下载是否成功
     if not download_image(img1_url, temp_path(ctx, "captcha.jpg")):
         raise CaptchaRetryableError("验证码背景图下载失败")
-    sprite = ctx.wait.until(EC.visibility_of_element_located(XPATH_CONFIG["CAPTCHA_IMG_INSTRUCTION"]))
-    img2_url = sprite.get_attribute("src")
+    if not ctx.browser.wait_js(
+            _frame_el_visible_js(XPATH_CONFIG["CAPTCHA_IMG_INSTRUCTION"]),
+            ctx.timeout, frame_ctx=ctx.captcha_ctx):
+        raise CaptchaRetryableError("验证码小图元素未出现")
+    img2_url = ctx.browser.qs_eval(
+        XPATH_CONFIG["CAPTCHA_IMG_INSTRUCTION"],
+        "el.getAttribute('src')", frame_ctx=ctx.captcha_ctx)
     logger.info("开始下载验证码图片(2): " + img2_url)
     # 修复：检查下载是否成功
     if not download_image(img2_url, temp_path(ctx, "sprite.jpg")):
@@ -631,7 +1181,7 @@ def compute_similarity(img1_path, img2_path):
 
 def run():
     ctx = None
-    driver = None
+    browser = None
     temp_dir = None
     debug = False
     try:
@@ -641,8 +1191,6 @@ def run():
         user = os.environ.get("RAINYUN_USER", "")
         pwd = os.environ.get("RAINYUN_PWD", "")
         debug = os.environ.get("DEBUG", "false").lower() == "true"
-        # 容器环境默认启用 Linux 模式
-        linux = os.environ.get("LINUX_MODE", "true").lower() == "true"
 
         # 检查必要配置
         if not user or not pwd:
@@ -673,20 +1221,11 @@ def run():
         logger.info("初始化 ddddocr")
         ocr = ddddocr.DdddOcr(ocr=True, show_ad=False)
         det = ddddocr.DdddOcr(det=True, show_ad=False)
-        logger.info("初始化 Selenium")
-        driver = init_selenium(debug=debug, linux=linux)
-        wait = WebDriverWait(driver, timeout)
-        # 注意：不要注入 stealth.min.js 之类的反检测脚本。
-        # Cap 人机验证的 instrumentation 会检测被 patch 的原生函数，
-        # 注入后验证永远超时失败（实测 2026-12-09）。
-        # 另外把 HeadlessChrome UA 换成普通 Chrome UA，否则 Cap
-        # 挑战接口直接返回 403 {"error":"Blocked"}。
-        # （登录流程的腾讯验证码处理函数 process_captcha 不受影响）
-        override_user_agent(driver)
+        browser = init_browser(debug=debug)
         temp_dir = tempfile.mkdtemp(prefix="rainyun-")
         ctx = RuntimeContext(
-            driver=driver,
-            wait=wait,
+            browser=browser,
+            timeout=timeout,
             ocr=ocr,
             det=det,
             temp_dir=temp_dir,
@@ -724,9 +1263,9 @@ def run():
         # === 核心逻辑：无论成功失败，这里都会执行 ===
 
         # 1. 关闭浏览器
-        if driver:
+        if browser:
             try:
-                driver.quit()
+                browser.quit(keep=debug)
             except Exception:
                 pass
 
