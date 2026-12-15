@@ -624,12 +624,11 @@ def _click_earn_link(ctx: RuntimeContext) -> bool:
     return False
 
 
-def open_earn_page(ctx: RuntimeContext) -> None:
-    """打开赚取积分页。
+def _open_earn_page_once(ctx: RuntimeContext) -> bool:
+    """单轮打开赚取积分页，卡片出现返回 True。
 
     优先点站内链接（客户端跳转，绕过冷启动路由守卫）；
-    找不到链接或跳转后卡片未出现时，退回整页 GET（原逻辑），
-    失败重试一次。
+    找不到链接或跳转后卡片未出现时，退回整页 GET（原逻辑）。
     """
     ctx.browser.navigate(build_app_url("/dashboard"), wait_s=3)
     # 等应用启动完成再跳转（readyState + 额外沉淀），否则路由守卫
@@ -638,16 +637,38 @@ def open_earn_page(ctx: RuntimeContext) -> None:
     time.sleep(3)
     if _click_earn_link(ctx):
         if ctx.browser.wait_xpath(XPATH_CONFIG["CHECKIN_CARD"], ctx.timeout):
-            return
+            return True
         logger.warning("站内链接跳转后未出现签到卡片，改用整页 GET")
     for attempt in (1, 2):
         ctx.browser.navigate(build_app_url("/account/reward/earn"), wait_s=3)
         if ctx.browser.wait_xpath(XPATH_CONFIG["CHECKIN_CARD"], ctx.timeout):
-            return
+            return True
         if attempt == 1:
             logger.warning("赚取积分页未加载出签到卡片，重试一次")
-            continue
-        raise Exception("赚取积分页未加载出签到卡片，可能页面结构已变更")
+    return False
+
+
+def open_earn_page(ctx: RuntimeContext) -> None:
+    """打开赚取积分页，整轮最多重试 3 次（间隔 20 秒）。
+
+    2026-12-14 08:00 定时运行单轮全程未加载出卡片而终止，
+    08:26 外部补跑一次即成——是页面偶发慢/未渲染，不是结构变更。
+    把重试收进脚本内部，定时运行可自愈，不必等外部盯守补跑。
+    """
+    for round_no in (1, 2, 3):
+        if _open_earn_page_once(ctx):
+            return
+        try:
+            where = ctx.browser.eval(
+                "location.href + ' | ' + document.title")
+        except Exception:
+            where = "未知"
+        logger.warning(
+            f"赚取积分页第 {round_no}/3 轮未加载出签到卡片，当前页面: {where}")
+        if round_no < 3:
+            time.sleep(20)
+    raise Exception("赚取积分页未加载出签到卡片（3 轮重试后仍失败），"
+                    "可能页面结构已变更")
 
 
 # Cap widget 的 shadow DOM 内可点元素（实测是 DIV.captcha-trigger，
